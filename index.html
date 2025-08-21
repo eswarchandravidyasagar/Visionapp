@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Hands-Free Draw</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    :root { --pad: 10px; --ui-bg: rgba(0,0,0,.6); --ui-fg: #fff; --accent: #4ade80; }
+    html,body { height:100%; margin:0; background:#0b0b0b; color:#fff; font-family:system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif;}
+    .app { position:relative; height:100%; }
+    video, canvas { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; border:0; }
+    #art { background:transparent; }
+    #overlay { pointer-events:none; }
+    .ui {
+      position:absolute; left:50%; transform:translateX(-50%);
+      bottom: var(--pad); display:flex; gap:.75rem; align-items:center;
+      background:var(--ui-bg); padding:.6rem .8rem; border-radius:999px; backdrop-filter: blur(8px);
+      box-shadow: 0 6px 20px rgba(0,0,0,.35);
+    }
+    .ui > * { display:flex; align-items:center; gap:.35rem; color:var(--ui-fg); }
+    .btn {
+      padding:.45rem .75rem; border-radius:999px; border:1px solid rgba(255,255,255,.15);
+      background: rgba(255,255,255,.06); cursor:pointer; user-select:none;
+    }
+    .btn:hover { background: rgba(255,255,255,.12); }
+    .chip { font-size:.85rem; opacity:.9 }
+    input[type="color"]{ width:34px; height:34px; border:none; padding:0; border-radius:50%; overflow:hidden; cursor:pointer; }
+    input[type="range"]{ width:140px; }
+    .hint {
+      position:absolute; top:var(--pad); left:50%; transform:translateX(-50%);
+      background:var(--ui-bg); padding:.5rem .75rem; border-radius:12px; font-size:.92rem;
+      display:flex; gap:.6rem; align-items:center;
+    }
+    .status-dot { width:10px; height:10px; border-radius:50%; background:#aaa; }
+    .status-dot.draw { background: var(--accent); }
+    .status-dot.erase { background: #f97316; }
+    .legend { opacity:.85 }
+    .toggle {
+      display:flex; align-items:center; gap:.4rem; padding:.35rem .6rem; border-radius:12px;
+      border:1px solid rgba(255,255,255,.15); background:rgba(255,255,255,.06);
+    }
+    .kbd { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size:.82rem; opacity:.9; }
+    .corner {
+      position: absolute; right: var(--pad); top: var(--pad); display:flex; gap:.5rem; align-items:center;
+      background: var(--ui-bg); padding:.45rem .6rem; border-radius:12px;
+    }
+    .link { color:#a5b4fc; text-decoration:underline dotted; cursor:pointer; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <video id="video" playsinline></video>
+    <canvas id="art"></canvas>      <!-- where your drawing lives -->
+    <canvas id="overlay"></canvas>  <!-- landmarks & cursor -->
+
+    <div class="hint">
+      <div class="status-dot" id="modeDot"></div>
+      <div class="legend" id="legend">pinch index+thumb to draw • middle+thumb to erase • open palm ~1.5s to clear</div>
+    </div>
+
+    <div class="corner">
+      <label class="toggle">
+        <input type="checkbox" id="showOverlay" checked />
+        <span>Show landmarks</span>
+      </label>
+      <label class="toggle">
+        <input type="checkbox" id="mirror" checked />
+        <span>Mirror</span>
+      </label>
+    </div>
+
+    <div class="ui" id="controls">
+      <label class="chip">
+        Color <input type="color" id="color" value="#4ade80" />
+      </label>
+      <label class="chip">
+        Brush <input type="range" id="size" min="2" max="40" step="1" value="8" />
+      </label>
+      <button class="btn" id="undo">Undo</button>
+      <button class="btn" id="clear">Clear</button>
+      <button class="btn" id="save">Save PNG</button>
+    </div>
+  </div>
+
+  <!-- MediaPipe Hands (classic solution API) -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+
+  <script>
+  (async () => {
+    const video = document.getElementById('video');
+    const art = document.getElementById('art');
+    const overlay = document.getElementById('overlay');
+    const ctxArt = art.getContext('2d');
+    const ctxOv  = overlay.getContext('2d');
+
+    const colorEl = document.getElementById('color');
+    const sizeEl  = document.getElementById('size');
+    const undoEl  = document.getElementById('undo');
+    const clearEl = document.getElementById('clear');
+    const saveEl  = document.getElementById('save');
+    const showOverlayEl = document.getElementById('showOverlay');
+    const mirrorEl = document.getElementById('mirror');
+    const modeDot = document.getElementById('modeDot');
+
+    // Canvas sizing
+    function fit() {
+      const w = overlay.clientWidth;
+      const h = overlay.clientHeight;
+      [art, overlay].forEach(c => {
+        const dpr = window.devicePixelRatio || 1;
+        c.width  = Math.round(w * dpr);
+        c.height = Math.round(h * dpr);
+        c.style.width = w + 'px';
+        c.style.height = h + 'px';
+        const g = c.getContext('2d');
+        g.setTransform(dpr, 0, 0, dpr, 0, 0); // scale for crisp lines
+      });
+    }
+    addEventListener('resize', fit);
+
+    // Stroke history for undo/redraw
+    const strokes = []; // {points:[{x,y}], color, size, mode:'draw'|'erase'}
+    let currentStroke = null;
+
+    function redrawAll() {
+      ctxArt.clearRect(0,0,art.width,art.height);
+      for (const s of strokes) drawStroke(ctxArt, s);
+    }
+    function drawStroke(ctx, s) {
+      if (s.points.length < 2) return;
+      ctx.save();
+      ctx.lineJoin = 'round';
+      ctx.lineCap  = 'round';
+      ctx.lineWidth = s.size;
+      ctx.globalCompositeOperation = (s.mode === 'erase') ? 'destination-out' : 'source-over';
+      ctx.strokeStyle = s.color;
+      ctx.beginPath();
+      ctx.moveTo(s.points[0].x, s.points[0].y);
+      for (let i=1;i<s.points.length;i++){
+        const p = s.points[i];
+        ctx.lineTo(p.x, p.y);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    undoEl.onclick  = () => { strokes.pop(); redrawAll(); };
+    clearEl.onclick = () => { strokes.length = 0; redrawAll(); };
+    saveEl.onclick  = () => {
+      // compose art over a transparent background; optionally include current frame?
+      const a = document.createElement('a');
+      a.download = `hands-free-draw-${Date.now()}.png`;
+      a.href = art.toDataURL('image/png');
+      a.click();
+    };
+
+    // Gesture helpers
+    function dist(a,b){ const dx=a.x-b.x, dy=a.y-b.y; return Math.hypot(dx,dy); }
+    function toCanvasCoords(normX, normY) {
+      // MediaPipe gives x,y normalized [0,1]; handle mirror option
+      const x = mirrorEl.checked ? (1 - normX) : normX;
+      return { x: x * overlay.width, y: normY * overlay.height };
+    }
+
+    // Clear-on-open-palm timer
+    let openPalmSince = null;
+    const CLEAR_HOLD_MS = 1500;
+
+    // Drawing state
+    let mode = 'idle'; // 'idle' | 'draw' | 'erase'
+    function setMode(m){
+      mode = m;
+      modeDot.classList.toggle('draw', m==='draw');
+      modeDot.classList.toggle('erase', m==='erase');
+    }
+
+    // Setup MediaPipe Hands
+    fit();
+    const hands = new Hands({
+      locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+    });
+    hands.setOptions({
+      selfieMode: true,
+      maxNumHands: 1,
+      minDetectionConfidence: 0.6,
+      minTrackingConfidence: 0.6,
+      modelComplexity: 1
+    });
+
+    hands.onResults(onResults);
+
+    // Start camera
+    const camera = new Camera(video, {
+      onFrame: async () => { await hands.send({image: video}); },
+      width: 1280, height: 720
+    });
+    camera.start().catch(err=>{
+      alert('Camera error: ' + err.message);
+      console.error(err);
+    });
+
+    function onResults(results){
+      // resize video element to maintain overlay alignment
+      // (video is below canvases, so we just draw overlays using normalized coords)
+      ctxOv.clearRect(0,0,overlay.width,overlay.height);
+      if (!results.multiHandLandmarks || results.multiHandLandmarks.length === 0) {
+        // No hand: end current stroke if any
+        if (currentStroke){ strokes.push(currentStroke); currentStroke=null; }
+        setMode('idle');
+        openPalmSince = null;
+        return;
+      }
+
+      const lm = results.multiHandLandmarks[0]; // first hand
+      const handedness = results.multiHandedness?.[0]?.label || 'Unknown';
+
+      // Optionally draw landmarks
+      if (showOverlayEl.checked) {
+        drawConnectors(ctxOv, lm, HAND_CONNECTIONS, {lineWidth: 2});
+        drawLandmarks(ctxOv, lm, {lineWidth: 1, radius: 3});
+      }
+
+      // Landmarks indices: 4 thumb tip, 8 index tip, 12 middle tip, 0 wrist, 9 middle mcp
+      const wrist = lm[0], midMcp = lm[9];
+      const refSize = dist(wrist, midMcp) || 0.1; // reference scale (hand size)
+
+      const thumbTip  = lm[4], indexTip = lm[8], middleTip = lm[12];
+
+      const pinchIndex = dist(thumbTip, indexTip) / refSize;
+      const pinchMiddle = dist(thumbTip, middleTip) / refSize;
+
+      const PINCH_ON = 0.45;  // lower = easier to trigger
+      const PINCH_OFF = 0.55; // hysteresis
+
+      // Determine finger extension (for open palm detection)
+      function fingerExtended(tipIdx, pipIdx) {
+        // If tip y < pip y (not mirrored vertically), finger is likely extended.
+        // MediaPipe y grows downward; use normalized y directly.
+        return lm[tipIdx].y < lm[pipIdx].y - 0.02;
+      }
+      const extended =
+        [8,12,16,20].map((tip,i)=>fingerExtended(tip, tip-2)); // index..pinky
+      const thumbOpen = lm[4].x < lm[3].x; // rough heuristic for right-hand; selfieMode=true mirrors it, but good enough
+
+      const isOpenPalm = extended.every(Boolean) && thumbOpen;
+
+      // Open-palm hold to clear
+      const now = performance.now();
+      if (isOpenPalm) {
+        if (!openPalmSince) openPalmSince = now;
+        if (now - openPalmSince > CLEAR_HOLD_MS) {
+          strokes.length = 0;
+          redrawAll();
+          openPalmSince = now + 1e9; // prevent repeat until palm released
+        }
+      } else {
+        openPalmSince = null;
+      }
+
+      // Decide mode with hysteresis
+      if (mode === 'draw') {
+        if (pinchIndex > PINCH_OFF) setMode('idle');
+      } else if (mode === 'erase') {
+        if (pinchMiddle > PINCH_OFF) setMode('idle');
+      } else { // idle
+        if (pinchIndex < PINCH_ON) setMode('draw');
+        else if (pinchMiddle < PINCH_ON) setMode('erase');
+      }
+
+      // Cursor point uses index tip
+      const pt = toCanvasCoords(indexTip.x, indexTip.y);
+
+      // Visual cursor
+      if (showOverlayEl.checked) {
+        ctxOv.save();
+        ctxOv.beginPath();
+        ctxOv.arc(pt.x, pt.y, 8, 0, Math.PI*2);
+        ctxOv.lineWidth = 2;
+        ctxOv.strokeStyle = mode==='erase' ? '#f97316' : (mode==='draw' ? '#22c55e' : '#9ca3af');
+        ctxOv.stroke();
+        ctxOv.restore();
+      }
+
+      // Drawing/Erasing
+      if (mode==='draw' || mode==='erase') {
+        if (!currentStroke) {
+          currentStroke = {
+            points: [],
+            color: colorEl.value,
+            size: parseInt(sizeEl.value,10),
+            mode: mode==='erase' ? 'erase' : 'draw'
+          };
+        }
+        // If user changed tool mid-stroke, commit and start a new one
+        if ((mode==='erase' && currentStroke.mode!=='erase') ||
+            (mode==='draw'  && currentStroke.mode!=='draw')) {
+          if (currentStroke.points.length>0) strokes.push(currentStroke);
+          currentStroke = {
+            points: [],
+            color: colorEl.value,
+            size: parseInt(sizeEl.value,10),
+            mode: mode==='erase' ? 'erase' : 'draw'
+          };
+        }
+
+        currentStroke.points.push({x: pt.x, y: pt.y});
+        // incremental draw for responsiveness
+        drawStroke(ctxArt, currentStroke);
+      } else {
+        if (currentStroke) {
+          strokes.push(currentStroke);
+          currentStroke = null;
+        }
+      }
+    }
+
+    // UI toggles
+    showOverlayEl.onchange = () => {
+      overlay.style.display = showOverlayEl.checked ? 'block' : 'none';
+    };
+    mirrorEl.onchange = () => { /* visible effect is just coordinate flip */ };
+
+    // Keyboard helpers (optional)
+    addEventListener('keydown', (e)=>{
+      if (e.key === 'z' && (e.ctrlKey || e.metaKey)) { // cmd/ctrl+z
+        strokes.pop(); redrawAll();
+      } else if (e.key === 'c' && (e.ctrlKey || e.metaKey)) {
+        strokes.length = 0; redrawAll();
+      }
+    });
+  })();
+  </script>
+</body>
+</html>
